@@ -5,7 +5,7 @@ import * as kb from "./keyboards";
 import type { Markup } from "./keyboards";
 import { type OutMsg, type Outbox } from "./outbox";
 import { type PlayerReadiness, isReady } from "./db";
-import { formatRu, parseYMD, ymdToString } from "./dates";
+import { type YMD, formatDeadline, formatRu, ymdToString } from "./dates";
 import { DrawImpossible, NotReadyError, Service, UserError } from "./service";
 import * as t from "./texts";
 
@@ -282,10 +282,54 @@ export function registerHandlers(bot: Bot, db: Database, outbox: Outbox): void {
     if (note) await safeSend(ctx, game.organizer_id, note);
   });
   route("dl", 1, (ctx, gid) => screenDeadline(ctx, uidOf(ctx), gid));
+  // дата зашита в кнопки числом YYYYMMDD, время — HHMM (например 1830), чтобы не хранить промежуточное состояние
+  const toYmd = (n: number): YMD => ({ y: Math.floor(n / 10000), m: Math.floor(n / 100) % 100, d: n % 100 });
+  const ymdNum = ({ y, m, d }: YMD): number => y * 10000 + m * 100 + d;
+  const pad2 = (n: number) => String(n).padStart(2, "0");
+  const timeStr = (n: number) => `${pad2(Math.floor(n / 100))}:${pad2(n % 100)}`;
+  const timeNum = (hhmm: string) => Number(hhmm.replace(":", ""));
+  const dateNum = (iso: string) => ymdNum({ y: +iso.slice(0, 4), m: +iso.slice(5, 7), d: +iso.slice(8, 10) });
+
+  /** Ставит/меняет дедлайн и оповещает всех участников (при смене — «было → стало»). */
+  async function applyDeadline(ctx: Context, gid: number, date: YMD, time: string, tz: number): Promise<void> {
+    const { game, previous } = await svc.setDeadline(gid, uidOf(ctx), date, time, tz);
+    const now = { date: game.deadline_date!, time: game.deadline_time, tz: game.tz_offset };
+    const was = previous.deadline_date
+      ? { date: previous.deadline_date, time: previous.deadline_time, tz: previous.tz_offset }
+      : null;
+    const same = was && was.date === now.date && was.time === now.time && was.tz === now.tz;
+    if (!same) await notifyPlayers(gid, uidOf(ctx), was ? t.deadlineChangedNotice(game.title, was, now) : t.deadlineSetNotice(game.title, now));
+    await screenDeadline(ctx, uidOf(ctx), gid);
+  }
+
+  async function existingDeadline(gid: number, uid: number) {
+    const game = await svc.organizerOpenGame(gid, uid);
+    if (!game.deadline_date) throw new UserError("Сначала задайте дедлайн.");
+    return game;
+  }
+
   route("dls", 1, async (ctx, gid) => {
     await svc.organizerOpenGame(gid, uidOf(ctx));
-    await db.setState(uidOf(ctx), "deadline_date", { gid });
-    await show(ctx, t.ASK_DEADLINE, kb.cancelToDeadline(gid));
+    await db.setState(uidOf(ctx), "deadline_date", { gid, mode: "new" });
+    await show(ctx, t.ASK_DEADLINE_DATE, kb.cancelToDeadline(gid));
+  });
+  route("dld", 1, async (ctx, gid) => {
+    await existingDeadline(gid, uidOf(ctx));
+    await db.setState(uidOf(ctx), "deadline_date", { gid, mode: "edit" });
+    await show(ctx, t.ASK_DEADLINE_DATE, kb.cancelToDeadline(gid));
+  });
+  route("dlt", 1, async (ctx, gid) => {
+    await existingDeadline(gid, uidOf(ctx));
+    await db.setState(uidOf(ctx), "deadline_time", { gid, mode: "edit" });
+    await show(ctx, t.ASK_DEADLINE_TIME, kb.cancelToDeadline(gid));
+  });
+  route("dlz", 1, async (ctx, gid) => {
+    const game = await existingDeadline(gid, uidOf(ctx));
+    await show(
+      ctx,
+      `Сейчас: ${formatDeadline(game.deadline_date!, game.deadline_time, game.tz_offset)}.\nВыберите часовой пояс: время дедлайна останется тем же по часам этого пояса.`,
+      kb.tzPicker(gid, dateNum(game.deadline_date!), timeNum(game.deadline_time)),
+    );
   });
   route("dlx", 1, async (ctx, gid) => {
     const game = await svc.organizerOpenGame(gid, uidOf(ctx));
@@ -294,13 +338,7 @@ export function registerHandlers(bot: Bot, db: Database, outbox: Outbox): void {
     if (had) await notifyPlayers(gid, uidOf(ctx), t.deadlineClearedNotice(game.title));
     await screenDeadline(ctx, uidOf(ctx), gid);
   });
-  // дата зашита в кнопку числом YYYYMMDD, второй аргумент — сдвиг часового пояса в часах
-  route("dz", 3, async (ctx, gid, ymd, tz) => {
-    const date = { y: Math.floor(ymd / 10000), m: Math.floor(ymd / 100) % 100, d: ymd % 100 };
-    const game = await svc.setDeadline(gid, uidOf(ctx), date, tz);
-    await notifyPlayers(gid, uidOf(ctx), t.deadlineSetNotice(game.title, ymdToString(date), tz));
-    await screenDeadline(ctx, uidOf(ctx), gid);
-  });
+  route("dz", 4, (ctx, gid, ymd, hhmm, tz) => applyDeadline(ctx, gid, toYmd(ymd), timeStr(hhmm), tz));
   route("to", 1, (ctx, gid) => screenTarget(ctx, uidOf(ctx), gid));
   route("lv", 1, async (ctx, gid) => {
     await svc.gameForPlayer(gid, uidOf(ctx));
@@ -570,13 +608,32 @@ export function registerHandlers(bot: Bot, db: Database, outbox: Outbox): void {
         await svc.editWish(st.data.gid, uid, st.data.wid, text);
         await afterWishSaved(ctx, st.data.gid, st.data.wid, "Изменено");
       } else if (st.state === "deadline_date") {
-        const { y, m, d } = svc.parseDeadlineDate(text);
-        await svc.organizerOpenGame(st.data.gid, uid);
-        await db.clearState(uid);
-        await ctx.reply(
-          `Дедлайн: ${formatRu(ymdToString({ y, m, d }))}.\nВ каком часовом поясе считать конец дня? Напоминания придут около 12:00 по этому времени.`,
-          { reply_markup: kb.tzPicker(st.data.gid, y * 10000 + m * 100 + d) },
-        );
+        const date = svc.parseDeadlineDate(text);
+        const { gid, mode } = st.data;
+        if (mode === "edit") {
+          const game = await existingDeadline(gid, uid);
+          await applyDeadline(ctx, gid, date, game.deadline_time, game.tz_offset);
+          await db.clearState(uid);
+        } else {
+          await svc.organizerOpenGame(gid, uid);
+          await db.setState(uid, "deadline_time", { gid, mode: "new", ymd: ymdNum(date) });
+          await ctx.reply(`Дата: ${formatRu(ymdToString(date))}.\n${t.ASK_DEADLINE_TIME}`, { reply_markup: kb.cancelToDeadline(gid) });
+        }
+      } else if (st.state === "deadline_time") {
+        const time = svc.parseDeadlineTime(text);
+        const { gid, mode, ymd } = st.data;
+        if (mode === "edit") {
+          const game = await existingDeadline(gid, uid);
+          await applyDeadline(ctx, gid, toYmd(dateNum(game.deadline_date!)), time, game.tz_offset);
+          await db.clearState(uid);
+        } else {
+          await svc.organizerOpenGame(gid, uid);
+          await db.clearState(uid);
+          await ctx.reply(
+            `Дедлайн: ${formatRu(ymdToString(toYmd(ymd)))} ${time}.\nВ каком часовом поясе это время? Напоминания и отсчёт идут по нему.`,
+            { reply_markup: kb.tzPicker(gid, ymd, timeNum(time)) },
+          );
+        }
       } else if (st.state === "wish_link" || st.state === "wish_price") {
         const { gid, wid } = st.data;
         if (st.state === "wish_link") await svc.setWishLink(gid, uid, wid, text);
@@ -595,7 +652,7 @@ export function registerHandlers(bot: Bot, db: Database, outbox: Outbox): void {
       if (!(err instanceof UserError)) throw err;
       // состояние сохраняется: можно сразу прислать исправленный текст
       const { gid, wid } = st.data ?? {};
-      if (st.state === "deadline_date") return void (await ctx.reply(err.message, { reply_markup: kb.cancelToDeadline(gid) }));
+      if (st.state.startsWith("deadline_")) return void (await ctx.reply(err.message, { reply_markup: kb.cancelToDeadline(gid) }));
       const cancel = gid && wid && (st.state === "wish_link" || st.state === "wish_price") ? kb.cancelToItem(gid, wid) : gid ? kb.cancelInput(gid) : undefined;
       await ctx.reply(err.message, cancel ? { reply_markup: cancel } : undefined);
     }
@@ -603,6 +660,6 @@ export function registerHandlers(bot: Bot, db: Database, outbox: Outbox): void {
 
   bot.on("message", async (ctx) => {
     const st = await db.getState(uidOf(ctx));
-    await ctx.reply(st && ["title", "wish_add", "wish_edit", "wish_link", "wish_price", "deadline_date"].includes(st.state) ? t.NON_TEXT : t.UNKNOWN_TEXT);
+    await ctx.reply(st && ["title", "wish_add", "wish_edit", "wish_link", "wish_price", "deadline_date", "deadline_time"].includes(st.state) ? t.NON_TEXT : t.UNKNOWN_TEXT);
   });
 }

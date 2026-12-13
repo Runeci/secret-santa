@@ -1,9 +1,8 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { MAX_TZ, MIN_TZ } from "../src/config";
-import { daysWord, localNow, parseDateInput, tzLabel, weekday } from "../src/dates";
+import { daysWord, deadlineInstant, formatDeadline, localNow, parseDateInput, parseTimeInput, timeLeftText, tzLabel, weekday } from "../src/dates";
 import { InvalidInput } from "../src/links";
-import { REMIND_HOUR, planReminders } from "../src/reminders";
+import { SATURDAY_HOUR, planReminders } from "../src/reminders";
 
 const at = (iso: string) => Date.parse(iso + "Z"); // момент в UTC
 const NOW = at("2026-11-13T12:00:00"); // пятница
@@ -56,96 +55,127 @@ describe("localNow / вспомогательные", () => {
   });
 });
 
-describe("planReminders: суббота до дедлайна и день до него", () => {
-  // 14.11.2026 — суббота; 12:00 по UTC+3 = 09:00 UTC
-  const g = (deadline: string | null, tz = 3, last: string | null = null) => ({ deadline_date: deadline, tz_offset: tz, last_reminded_day: last });
-  const SAT_MORNING = at("2026-11-14T09:00:00");
+describe("parseTimeInput", () => {
+  it.each([
+    ["18:00", "18:00"], ["18.00", "18:00"], ["18 00", "18:00"], ["1800", "18:00"], ["9:30", "09:30"], ["930", "09:30"],
+    ["9", "09:00"], ["09:05", "09:05"], ["0:00", "00:00"], ["23:59", "23:59"], ["  7:15  ", "07:15"],
+  ])("принимает %j", (input, expected) => expect(parseTimeInput(input)).toBe(expected));
+  it.each(["", "abc", "24:00", "18:60", "25", "12:5", "1:2:3", "18:00:00", "-1:00", "18,30"])("отклоняет %j", (input) =>
+    expect(() => parseTimeInput(input)).toThrow(InvalidInput));
+});
 
-  it("нет дедлайна — ничего", () => expect(planReminders(g(null), SAT_MORNING)).toBeNull());
+describe("момент дедлайна и подписи", () => {
+  it("deadlineInstant: местное время минус часовой пояс", () => {
+    expect(deadlineInstant("2026-11-25", "18:00", 3)).toBe(Date.UTC(2026, 10, 25, 15, 0));
+    expect(deadlineInstant("2026-11-25", "00:30", 3)).toBe(Date.UTC(2026, 10, 24, 21, 30)); // прошлые сутки по UTC
+    expect(deadlineInstant("2026-11-25", "23:59", 0)).toBe(Date.UTC(2026, 10, 25, 23, 59));
+  });
+  it("formatDeadline", () => expect(formatDeadline("2026-11-05", "09:05", 3)).toBe("05.11.2026 09:05 (UTC+3)"));
+  const H = 3_600_000;
+  it.each([
+    [49 * H, "2 дн."], [48 * H, "2 дн."], [47 * H, "47 ч"], [26 * H, "26 ч"], [3 * H, "3 ч"], [2 * H, "2 ч"],
+    [119 * 60_000, "около часа"], [61 * 60_000, "около часа"], [59 * 60_000, "меньше часа"], [1, "меньше часа"],
+  ])("timeLeftText(%i)", (ms, text) => expect(timeLeftText(ms)).toBe(text));
+});
 
-  it("суббота утром (дедлайн далеко): напоминают участникам, организатору сводки нет", () => {
-    expect(planReminders(g("2026-11-25"), SAT_MORNING)).toEqual({ today: "2026-11-14", daysLeft: 11, participants: true, organizer: false });
+describe("planReminders: суббота в 10:00, за сутки и за час", () => {
+  // дедлайн 25.11.2026 18:00 по UTC+3 = 15:00 UTC; суббота — 14.11 и 21.11
+  const g = (over: Record<string, unknown> = {}) => ({
+    deadline_date: "2026-11-25", deadline_time: "18:00", tz_offset: 3,
+    rem_day_before: 0, rem_hour_before: 0, last_saturday: null as string | null, ...over,
   });
-  it("до 12:00 по местному времени — рано", () => {
-    expect(planReminders(g("2026-11-25"), at("2026-11-14T08:59:00"))).toBeNull();
-    expect(REMIND_HOUR).toBe(12);
+  const SAT_10 = at("2026-11-14T07:00:00"); // суббота 10:00 по UTC+3
+
+  it("нет дедлайна — ничего", () => expect(planReminders(g({ deadline_date: null }), SAT_10)).toBeNull());
+
+  describe("по субботам в 10:00, пока до дедлайна больше суток", () => {
+    it("суббота 10:00 — напоминание участникам, без сводки организатору", () => {
+      const p = planReminders(g(), SAT_10)!;
+      expect(p).toMatchObject({ kind: "saturday", organizer: false, marks: { saturday: "2026-11-14" } });
+      expect(p.msLeft).toBe(at("2026-11-25T15:00:00") - SAT_10);
+      expect(SATURDAY_HOUR).toBe(10);
+    });
+    it("до 10:00 рано; позже в тот же день (после сбоя) — ещё можно", () => {
+      expect(planReminders(g(), at("2026-11-14T06:59:00"))).toBeNull();
+      expect(planReminders(g(), at("2026-11-14T15:00:00"))).toMatchObject({ kind: "saturday" });
+    });
+    it("в обычные дни недели — ничего", () => {
+      for (const d of ["10", "11", "12", "13", "15", "16", "17", "18"])
+        expect(planReminders(g(), at(`2026-11-${d}T09:00:00`)), d).toBeNull();
+    });
+    it("в этот день уже отправляли — не повторяем; в следующую субботу — снова", () => {
+      expect(planReminders(g({ last_saturday: "2026-11-14" }), SAT_10)).toBeNull();
+      expect(planReminders(g({ last_saturday: "2026-11-07" }), SAT_10)).not.toBeNull();
+      expect(planReminders(g({ last_saturday: "2026-11-14" }), at("2026-11-21T07:00:00"))).toMatchObject({ kind: "saturday" });
+    });
+    it("если «за сутки» наступит меньше чем через 2 часа — субботнее не дублирует его", () => {
+      // дедлайн воскресенье 11:00 (08:00Z): в субботу 10:00 (07:00Z) до него 25 часов
+      expect(planReminders(g({ deadline_date: "2026-11-15", deadline_time: "11:00" }), SAT_10)).toBeNull();
+      // а при 30 часах до дедлайна субботнее приходит
+      expect(planReminders(g({ deadline_date: "2026-11-15", deadline_time: "16:00" }), SAT_10)).toMatchObject({ kind: "saturday" });
+    });
+    it("граница суток по часовому поясу: суббота у организатора ≠ суббота по UTC", () => {
+      expect(planReminders(g(), at("2026-11-13T21:30:00"))).toBeNull(); // UTC+3: суббота 00:30 — рано
+      expect(planReminders(g({ tz_offset: -5 }), at("2026-11-14T03:00:00"))).toBeNull(); // там ещё пятница 22:00
+      expect(planReminders(g({ tz_offset: -5 }), at("2026-11-14T15:00:00"))).toMatchObject({ kind: "saturday", marks: { saturday: "2026-11-14" } });
+      expect(planReminders(g({ tz_offset: 10 }), at("2026-11-13T23:00:00"))).toBeNull(); // суббота 09:00 — рано
+      expect(planReminders(g({ tz_offset: 10 }), at("2026-11-14T00:00:00"))).toMatchObject({ kind: "saturday" }); // суббота 10:00
+    });
   });
-  it("в обычный день недели с далёким дедлайном — ничего", () => {
-    expect(planReminders(g("2026-11-25"), at("2026-11-18T09:00:00"))).toBeNull(); // среда
+
+  describe("за сутки до дедлайна", () => {
+    const D = at("2026-11-25T15:00:00");
+    it("ровно за сутки — напоминание и сводка организатору", () => {
+      expect(planReminders(g(), D - 24 * 3_600_000)).toMatchObject({ kind: "day_before", organizer: true, marks: { dayBefore: true } });
+    });
+    it("за сутки и минуту — рано (если не суббота)", () => {
+      expect(planReminders(g(), D - 24 * 3_600_000 - 60_000)).toBeNull(); // вторник 24.11 14:59Z
+    });
+    it("в любой день недели; повторно не шлём", () => {
+      expect(planReminders(g(), D - 12 * 3_600_000)).toMatchObject({ kind: "day_before" });
+      expect(planReminders(g({ rem_day_before: 1 }), D - 12 * 3_600_000)).toBeNull();
+    });
   });
-  it("за день до дедлайна — участникам и организатору, в любой день недели", () => {
-    expect(planReminders(g("2026-11-25"), at("2026-11-24T10:00:00"))).toEqual({ today: "2026-11-24", daysLeft: 1, participants: true, organizer: true });
+
+  describe("за час до дедлайна", () => {
+    const D = at("2026-11-25T15:00:00");
+    it("ровно за час — напоминание и сводка; в разметке отмечено и «за сутки»", () => {
+      expect(planReminders(g({ rem_day_before: 1 }), D - 3_600_000)).toMatchObject({
+        kind: "hour_before", organizer: true, marks: { hourBefore: true, dayBefore: true },
+      });
+    });
+    it("за 61 минуту ещё «за сутки» (если не отправляли), за 59 — уже «за час»", () => {
+      expect(planReminders(g(), D - 61 * 60_000)).toMatchObject({ kind: "day_before" });
+      expect(planReminders(g({ rem_day_before: 1 }), D - 61 * 60_000)).toBeNull();
+      expect(planReminders(g({ rem_day_before: 1 }), D - 59 * 60_000)).toMatchObject({ kind: "hour_before" });
+    });
+    it("не повторяется", () => expect(planReminders(g({ rem_hour_before: 1, rem_day_before: 1 }), D - 30 * 60_000)).toBeNull());
+    it("опоздавшее расписание: за 30 минут, ничего не отправлено — шлём только «за час», не оба", () => {
+      expect(planReminders(g(), D - 30 * 60_000)).toMatchObject({ kind: "hour_before", marks: { hourBefore: true, dayBefore: true } });
+    });
   });
-  it("в день дедлайна — только сводка организатору", () => {
-    expect(planReminders(g("2026-11-25"), at("2026-11-25T09:00:00"))).toEqual({ today: "2026-11-25", daysLeft: 0, participants: false, organizer: true });
+
+  it("в момент дедлайна и после — тишина", () => {
+    const D = at("2026-11-25T15:00:00");
+    for (const dt of [0, 1, 60_000, 3_600_000, 5 * 24 * 3_600_000]) expect(planReminders(g(), D + dt), String(dt)).toBeNull();
   });
-  it("дедлайн в субботу: в сам день участникам не напоминаем", () => {
-    const p = planReminders(g("2026-11-14"), SAT_MORNING)!;
-    expect(p.participants).toBe(false);
-    expect(p.organizer).toBe(true);
-  });
-  it("суббота = день до дедлайна: одно решение с обоими флагами", () => {
-    expect(planReminders(g("2026-11-15"), SAT_MORNING)).toEqual({ today: "2026-11-14", daysLeft: 1, participants: true, organizer: true });
-  });
-  it("после дедлайна — тишина", () => {
-    expect(planReminders(g("2026-11-25"), at("2026-11-26T09:00:00"))).toBeNull();
-    expect(planReminders(g("2026-11-25"), at("2026-12-05T09:00:00"))).toBeNull();
-  });
-  it("в этот местный день уже напоминали — не повторяем; на другой — снова", () => {
-    expect(planReminders(g("2026-11-25", 3, "2026-11-14"), SAT_MORNING)).toBeNull();
-    expect(planReminders(g("2026-11-25", 3, "2026-11-07"), SAT_MORNING)).not.toBeNull();
-  });
-  it("граница суток по часовому поясу: суббота в UTC ≠ суббота у организатора", () => {
-    // UTC+3: пятница 21:30 UTC уже суббота 00:30 — но рано (до 12:00)
-    expect(planReminders(g("2026-11-25"), at("2026-11-13T21:30:00"))).toBeNull();
-    // UTC−5: суббота 03:00 UTC — у организатора ещё пятница 22:00 → не суббота
-    expect(planReminders(g("2026-11-25", -5), at("2026-11-14T03:00:00"))).toBeNull();
-    // UTC−5: суббота 17:00 UTC = суббота 12:00 у организатора → напоминаем
-    expect(planReminders(g("2026-11-25", -5), at("2026-11-14T17:00:00"))).toMatchObject({ today: "2026-11-14", participants: true });
-    // UTC+10: пятница 23:00 UTC = суббота 09:00 → ещё рано; суббота 02:00 UTC = 12:00 → можно
-    expect(planReminders(g("2026-11-25", 10), at("2026-11-13T23:00:00"))).toBeNull();
-    expect(planReminders(g("2026-11-25", 10), at("2026-11-14T02:00:00"))).toMatchObject({ today: "2026-11-14", participants: true });
-  });
-  it("переход через год", () => {
-    expect(planReminders(g("2027-01-01"), at("2026-12-31T09:00:00"))).toMatchObject({ daysLeft: 1, participants: true, organizer: true });
-  });
-  it("високосный день", () => {
-    expect(planReminders(g("2028-03-01"), at("2028-02-29T09:00:00"))).toMatchObject({ daysLeft: 1 });
+  it("переход через год и високосный день", () => {
+    // дедлайн 01.01.2027 00:30 по UTC+3 = 31.12.2026 21:30Z; за сутки — 30.12 21:30Z
+    expect(planReminders(g({ deadline_date: "2027-01-01", deadline_time: "00:30" }), at("2026-12-30T21:30:00"))).toMatchObject({ kind: "day_before" });
+    // 01.03.2028 09:00 UTC+0; за сутки — 29.02.2028 09:00Z (високосный день)
+    expect(planReminders(g({ deadline_date: "2028-03-01", deadline_time: "09:00", tz_offset: 0 }), at("2028-02-29T09:00:00"))).toMatchObject({ kind: "day_before" });
   });
 });
 
-describe("расписание cron покрывает все поддерживаемые часовые пояса", () => {
+describe("расписание cron достаточно частое для «за час до дедлайна»", () => {
   const toml = readFileSync(new URL("../wrangler.toml", import.meta.url), "utf8");
-  const cron = /crons\s*=\s*\["([^"]+)"\]/.exec(toml)![1];
-  const [minute, hourField] = cron.split(" ");
-  const hours = new Set(
-    hourField.split(",").flatMap((part) => {
-      const [a, b] = part.split("-").map(Number);
-      return Array.from({ length: (b ?? a) - a + 1 }, (_, i) => a + i);
-    }),
-  );
-
-  it("запуск в начале часа", () => expect(minute).toBe("0"));
-  it("для каждого пояса есть запуск ровно в 12:00 по местному времени", () => {
-    for (let tz = MIN_TZ; tz <= MAX_TZ; tz++) {
-      const utcHour = (REMIND_HOUR - tz + 24) % 24;
-      expect(hours.has(utcHour), `UTC${tz >= 0 ? "+" : ""}${tz}: нужен запуск в ${utcHour}:00 UTC`).toBe(true);
-    }
-  });
-  it("лишних запусков нет: каждый час — это нужный запуск или повтор не позже чем через 2 часа после нужного", () => {
-    const needed = Array.from({ length: MAX_TZ - MIN_TZ + 1 }, (_, i) => (REMIND_HOUR - (MIN_TZ + i) + 24) % 24);
-    for (const h of hours) expect(needed.some((n) => (h - n + 24) % 24 <= 2), `${h}:00 UTC лишний`).toBe(true);
-    expect(hours.size).toBeLessThanOrEqual(needed.length + 2);
-  });
-  it("если рассылка в 12:00 не удалась, до конца того же местного дня есть ещё запуск (повтор)", () => {
-    for (let tz = MIN_TZ; tz <= MAX_TZ; tz++) {
-      const first = (REMIND_HOUR - tz + 24) % 24; // час UTC, когда у организатора 12:00
-      // следующий запуск через 1…13 часов — это ещё тот же местный день (до 23:00)
-      const retries = [...hours].filter((h) => {
-        const delta = (h - first + 24) % 24;
-        return delta >= 1 && delta <= 23 - REMIND_HOUR;
-      });
-      expect(retries.length, `UTC+${tz}`).toBeGreaterThan(0);
-    }
+  const crons = [...toml.matchAll(/crons\s*=\s*\[([^\]]*)\]/g)].flatMap((m) => [...m[1].matchAll(/"([^"]+)"/g)].map((x) => x[1]));
+  it("один запуск каждые N минут, N ≤ 5, круглые сутки", () => {
+    expect(crons.length).toBe(1);
+    const [min, hour, dom, mon, dow] = crons[0].split(" ");
+    const step = /^\*\/(\d+)$/.exec(min);
+    expect(step, `минутное поле «${min}» должно быть вида */N`).not.toBeNull();
+    expect(+step![1]).toBeLessThanOrEqual(5);
+    expect([hour, dom, mon, dow]).toEqual(["*", "*", "*", "*"]);
   });
 });

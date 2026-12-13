@@ -22,8 +22,16 @@ export interface Game {
   status: "open" | "drawn";
   created_at: number;
   deadline_date: string | null; // локальная дата дедлайна YYYY-MM-DD (необязательно)
+  deadline_time: string; // локальное время дедлайна HH:MM
   tz_offset: number; // часовой пояс организатора: сдвиг от UTC в часах
-  last_reminded_day: string | null;
+  rem_day_before: number; // 1 — напоминание «за сутки» по текущему дедлайну уже отправлено
+  rem_hour_before: number; // 1 — «за час» уже отправлено
+  last_saturday: string | null; // местный день последнего субботнего напоминания
+}
+export interface ReminderMarks {
+  dayBefore?: boolean;
+  hourBefore?: boolean;
+  saturday?: string;
 }
 export interface Player {
   game_id: number;
@@ -78,15 +86,26 @@ export class Database {
     return (await this.getGameByCode(code))!;
   }
 
-  async setDeadline(gameId: number, date: string, tzOffset: number, remindedDay: string): Promise<void> {
+  /** Ставит дедлайн и сбрасывает отметки напоминаний (marks — какие из них уже не нужны). */
+  async setDeadline(
+    gameId: number,
+    date: string,
+    time: string,
+    tzOffset: number,
+    marks: { dayBefore: boolean; hourBefore: boolean; saturday: string },
+  ): Promise<void> {
     await this.d
-      .prepare("UPDATE games SET deadline_date = ?, tz_offset = ?, last_reminded_day = ? WHERE id = ?")
-      .bind(date, tzOffset, remindedDay, gameId)
+      .prepare(
+        "UPDATE games SET deadline_date = ?, deadline_time = ?, tz_offset = ?, rem_day_before = ?, rem_hour_before = ?, last_saturday = ? WHERE id = ?",
+      )
+      .bind(date, time, tzOffset, marks.dayBefore ? 1 : 0, marks.hourBefore ? 1 : 0, marks.saturday, gameId)
       .run();
   }
   async clearDeadline(gameId: number): Promise<void> {
     await this.d
-      .prepare("UPDATE games SET deadline_date = NULL, last_reminded_day = NULL WHERE id = ?")
+      .prepare(
+        "UPDATE games SET deadline_date = NULL, rem_day_before = 0, rem_hour_before = 0, last_saturday = NULL WHERE id = ?",
+      )
       .bind(gameId)
       .run();
   }
@@ -96,8 +115,14 @@ export class Database {
       .all<Game>();
     return r.results;
   }
-  async setLastReminded(gameId: number, day: string): Promise<void> {
-    await this.d.prepare("UPDATE games SET last_reminded_day = ? WHERE id = ?").bind(day, gameId).run();
+  /** Отмечает отправленные напоминания (только перечисленные в marks). */
+  async markReminded(gameId: number, marks: ReminderMarks): Promise<void> {
+    await this.d
+      .prepare(
+        "UPDATE games SET rem_day_before = CASE WHEN ? THEN 1 ELSE rem_day_before END, rem_hour_before = CASE WHEN ? THEN 1 ELSE rem_hour_before END, last_saturday = COALESCE(?, last_saturday) WHERE id = ?",
+      )
+      .bind(marks.dayBefore ? 1 : 0, marks.hourBefore ? 1 : 0, marks.saturday ?? null, gameId)
+      .run();
   }
 
   getGame(id: number): Promise<Game | null> {

@@ -67,3 +67,36 @@ export function daysWord(n: number): string {
 }
 
 export const tzLabel = (offset: number): string => `UTC${offset >= 0 ? "+" : "−"}${Math.abs(offset)}`;
+
+const BAD_TIME = "Не понял время. Напишите, например: 18:00";
+
+/** Время дедлайна: 18:00, 18.00, 18 00, 1800, 9:30, 9 (= 9:00). Возвращает «HH:MM». */
+export function parseTimeInput(input: string): string {
+  const m = /^(\d{1,2})(?:[:.\s-]?(\d{2}))?$/.exec(input.trim());
+  if (!m) throw new InvalidInput(BAD_TIME);
+  const h = +m[1], min = m[2] === undefined ? 0 : +m[2];
+  if (h > 23 || min > 59) throw new InvalidInput("Такого времени не бывает: часы 0–23, минуты 0–59.");
+  return `${pad(h)}:${pad(min)}`;
+}
+
+/** Момент дедлайна в UTC (мс): локальные дата и время минус сдвиг часового пояса. */
+export function deadlineInstant(date: string, time: string, tzOffset: number): number {
+  const { y, m, d } = parseYMD(date);
+  const [h, min] = time.split(":").map(Number);
+  return Date.UTC(y, m - 1, d, h, min) - tzOffset * 3_600_000;
+}
+
+/** «20.12.2026 18:00 (UTC+3)» */
+export const formatDeadline = (date: string, time: string, tzOffset: number): string =>
+  `${formatRu(date)} ${time} (${tzLabel(tzOffset)})`;
+
+export const HOUR_MS = 3_600_000;
+export const DAY_MS = 24 * HOUR_MS;
+const HOUR = HOUR_MS;
+/** Сколько осталось до дедлайна: «7 дн.», «5 ч», «меньше часа». */
+export function timeLeftText(ms: number): string {
+  if (ms >= 48 * HOUR) return `${Math.floor(ms / (24 * HOUR))} дн.`;
+  if (ms >= 2 * HOUR) return `${Math.floor(ms / HOUR)} ч`;
+  if (ms >= HOUR) return "около часа";
+  return "меньше часа";
+}

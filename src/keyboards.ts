@@ -124,17 +124,22 @@ export const rulePicker = (gid: number, plist: Player[], selected: Set<number>):
 
 export const deadlineMenu = (gid: number, has: boolean): Markup =>
   kb(
-    [btn(has ? "✏️ Изменить дату" : "📅 Задать дедлайн", `dls:${gid}`)],
-    ...(has ? [[btn("❌ Убрать дедлайн", `dlx:${gid}`)]] : []),
+    ...(has
+      ? [
+          [btn("📅 Изменить дату", `dld:${gid}`), btn("🕒 Изменить время", `dlt:${gid}`)],
+          [btn("🌍 Часовой пояс", `dlz:${gid}`)],
+          [btn("❌ Убрать дедлайн", `dlx:${gid}`)],
+        ]
+      : [[btn("📅 Задать дедлайн", `dls:${gid}`)]]),
     [btn("⬅️ Управление", `m:${gid}`)],
   );
 
 const TZ_OFFSETS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
-/** Выбор часового пояса; дата зашита в кнопку числом YYYYMMDD, поэтому отдельное состояние не нужно. */
-export const tzPicker = (gid: number, ymd: number): Markup =>
+/** Выбор часового пояса; дата (YYYYMMDD) и время (HHMM) зашиты в кнопку, поэтому отдельное состояние не нужно. */
+export const tzPicker = (gid: number, ymd: number, hhmm: number): Markup =>
   kb(
-    ...[0, 4, 8].map((i) => TZ_OFFSETS.slice(i, i + 4).map((o) => btn(`UTC+${o}`, `dz:${gid}:${ymd}:${o}`))),
-    [btn("UTC+0", `dz:${gid}:${ymd}:0`)],
+    ...[0, 4, 8].map((i) => TZ_OFFSETS.slice(i, i + 4).map((o) => btn(`UTC+${o}`, `dz:${gid}:${ymd}:${hhmm}:${o}`))),
+    [btn("UTC+0", `dz:${gid}:${ymd}:${hhmm}:0`)],
     [btn("✖️ Отмена", `dl:${gid}`)],
   );
 

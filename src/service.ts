@@ -1,7 +1,7 @@
 import { MAX_PLAYERS, MAX_RULES, MAX_TZ, MIN_TZ, MAX_TITLE_LEN, MAX_WISHES, MAX_WISH_LEN, MIN_PLAYERS } from "./config";
 import { type Database, type Game, type Player, type PlayerReadiness, isReady } from "./db";
 import { DrawImpossible, makeDraw } from "./draw";
-import { type YMD, dayNumber, localNow, parseDateInput, ymdToString } from "./dates";
+import { DAY_MS, HOUR_MS, type YMD, deadlineInstant, localNow, parseDateInput, parseTimeInput, ymdToString } from "./dates";
 import { InvalidInput, normalizePrice, normalizeUrl } from "./links";
 
 export { DrawImpossible };
@@ -97,17 +97,41 @@ export class Service {
     }
   }
 
-  /** Ставит или меняет дедлайн (организатор, пока игра открыта). Конец дня — в часовом поясе organizer. */
-  async setDeadline(gameId: number, organizerId: number, date: YMD, tzOffset: number, nowMs = Date.now()): Promise<Game> {
-    await this.organizerOpenGame(gameId, organizerId);
-    // поддерживаемые пояса совпадают с кнопками и с часами запуска расписания (см. wrangler.toml)
+  parseDeadlineTime(input: string): string {
+    try {
+      return parseTimeInput(input);
+    } catch (err) {
+      if (err instanceof InvalidInput) throw new UserError(err.message);
+      throw err;
+    }
+  }
+
+  /**
+   * Ставит или меняет дедлайн (дата + время в часовом поясе организатора), пока игра открыта.
+   * Напоминания, момент которых уже прошёл (дедлайн ближе суток/часа), помечаются отправленными, чтобы не прийти «задним числом».
+   * Возвращает новую и прежнюю версию игры (по прежней видно «было → стало»).
+   */
+  async setDeadline(
+    gameId: number,
+    organizerId: number,
+    date: YMD,
+    time: string,
+    tzOffset: number,
+    nowMs = Date.now(),
+  ): Promise<{ game: Game; previous: Game }> {
+    const previous = await this.organizerOpenGame(gameId, organizerId);
+    // поддерживаемые пояса — те же, что в кнопках
     if (!Number.isInteger(tzOffset) || tzOffset < MIN_TZ || tzOffset > MAX_TZ) throw new UserError("Неверный часовой пояс.");
-    // дата должна быть не в прошлом по местному времени (сегодня — можно)
-    if (dayNumber(date) < dayNumber(localNow(nowMs, tzOffset)))
-      throw new UserError("Эта дата уже прошла в выбранном часовом поясе.");
-    // напоминания начнутся со следующих суток: сегодняшний день помечаем как «уже напомнили»
-    await this.db.setDeadline(gameId, ymdToString(date), tzOffset, ymdToString(localNow(nowMs, tzOffset)));
-    return (await this.db.getGame(gameId))!;
+    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) throw new UserError("Неверное время.");
+    const dateStr = ymdToString(date);
+    const msLeft = deadlineInstant(dateStr, time, tzOffset) - nowMs;
+    if (msLeft <= 60_000) throw new UserError("Это время уже прошло. Выберите момент в будущем.");
+    await this.db.setDeadline(gameId, dateStr, time, tzOffset, {
+      dayBefore: msLeft <= DAY_MS,
+      hourBefore: msLeft <= HOUR_MS,
+      saturday: ymdToString(localNow(nowMs, tzOffset)), // в день установки субботнее напоминание не шлём
+    });
+    return { game: (await this.db.getGame(gameId))!, previous };
   }
 
   async clearDeadline(gameId: number, organizerId: number): Promise<void> {

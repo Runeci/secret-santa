@@ -1,6 +1,7 @@
 /** Тексты (parse_mode HTML). Всё пользовательское обязательно экранируется через e(). */
 import { MAX_NAME_LEN, MAX_WISHES, MAX_WISH_LEN } from "./config";
-import { dayNumber, daysWord, formatRu, localNow, parseYMD, tzLabel } from "./dates";
+import { deadlineInstant, formatDeadline, timeLeftText } from "./dates";
+import type { ReminderKind } from "./reminders";
 import type { Game, PlayerReadiness, Wish } from "./db";
 
 /** Сокращение по символам (эмодзи не режутся пополам). */
@@ -20,8 +21,9 @@ export const ASK_WISH = `Напишите один подарок, которы�
 export const ASK_LINK =
   "Пришлите ссылку на подарок (карточка товара, магазин). Например: https://example.com/товар\nЕё можно будет изменить или убрать.";
 export const ASK_PRICE = "Напишите примерную стоимость, например: 3000 ₽ или около 50 $.\nЕё можно будет изменить или убрать.";
-export const ASK_DEADLINE =
-  "📅 Пришлите дату дедлайна: например 20.12 или 20.12.2026.\nДо этой даты участники должны добавить подарки и нажать «Мой список готов».";
+export const ASK_DEADLINE_DATE =
+  "📅 Пришлите дату дедлайна: например 20.12 или 20.12.2026.\nК этому моменту участники должны добавить подарки и нажать «Мой список готов».";
+export const ASK_DEADLINE_TIME = "🕒 Во сколько дедлайн? Например: 18:00";
 export const CANCELLED = "Отменено.";
 export const UNKNOWN_TEXT = "Не понял 🤔 Откройте меню: /start";
 export const STALE = "Эта кнопка устарела. Откройте меню: /start";
@@ -78,12 +80,10 @@ export function splitParts(header: string, lines: string[], footer: string, limi
 /** Строка про дедлайн для меню игры (null — дедлайна нет). Только для открытых игр. */
 export function deadlineLine(game: Game, nowMs: number): string | null {
   if (!game.deadline_date || game.status !== "open") return null;
-  const left = dayNumber(parseYMD(game.deadline_date)) - dayNumber(localNow(nowMs, game.tz_offset));
-  const date = formatRu(game.deadline_date);
-  if (left < 0) return `⚠️ Дедлайн прошёл (${date})`;
-  if (left === 0) return `📅 Дедлайн: сегодня, ${date} — последний день`;
-  if (left === 1) return `📅 Дедлайн: завтра, ${date}`;
-  return `📅 Дедлайн: до ${date} (осталось ${daysWord(left)})`;
+  const when = formatDeadline(game.deadline_date, game.deadline_time, game.tz_offset);
+  const left = deadlineInstant(game.deadline_date, game.deadline_time, game.tz_offset) - nowMs;
+  if (left <= 0) return `⚠️ Дедлайн прошёл (${when})`;
+  return `📅 Дедлайн: ${when} — осталось ${timeLeftText(left)}`;
 }
 
 export function gameMenu(game: Game, players: number, isOrg: boolean, ready?: boolean, wishCount = 1, deadline?: string | null): string {
@@ -167,26 +167,39 @@ export function notReadyParts(items: PlayerReadiness[], organizerName?: string):
 export function deadlineScreen(game: Game, nowMs: number): string {
   const head = "📅 <b>Дедлайн</b>\n\n";
   const rules =
-    "\n\nБот напоминает тем, кто не нажал «✅ Мой список готов»: по субботам до дедлайна и за день до него. " +
-    "Вам, организатору, — сводка за день до дедлайна и в его день.";
+    "\n\nБот напоминает тем, кто не нажал «✅ Мой список готов»: по субботам в 10:00, за сутки и за час до дедлайна. " +
+    "Вам, организатору, — сводка за сутки и за час. При любом изменении дедлайна все участники получают уведомление.";
   if (!game.deadline_date) return head + "Дедлайн не задан." + rules;
-  return `${head}${deadlineLine(game, nowMs)}\nЧасовой пояс: ${tzLabel(game.tz_offset)} (напоминания около 12:00 по нему)${rules}`;
+  return `${head}${deadlineLine(game, nowMs)}${rules}`;
 }
 
-export const deadlineSetNotice = (title: string, date: string, tz: number): string =>
-  `📅 В игре «${e(title)}» назначен дедлайн: до ${formatRu(date)} (${tzLabel(tz)}).\n` +
+type DeadlineWhen = { date: string; time: string; tz: number };
+const whenText = (w: DeadlineWhen): string => formatDeadline(w.date, w.time, w.tz);
+
+export const deadlineSetNotice = (title: string, w: DeadlineWhen): string =>
+  `📅 В игре «${e(title)}» назначен дедлайн: ${whenText(w)}.\n` +
   "Добавьте подарки и нажмите «✅ Мой список готов» на экране «📝 Мой список».";
+export const deadlineChangedNotice = (title: string, was: DeadlineWhen, now: DeadlineWhen): string =>
+  `📅 В игре «${e(title)}» изменён дедлайн.\nБыло: ${whenText(was)}\nСтало: ${whenText(now)}\n` +
+  "Список должен быть готов к новому сроку: «📝 Мой список» → «✅ Мой список готов».";
 export const deadlineClearedNotice = (title: string): string => `📅 В игре «${e(title)}» дедлайн отменён.`;
 
-export const deadlineReminder = (title: string, date: string, daysLeft: number): string =>
-  `⏰ Игра «${e(title)}»: ` +
-  (daysLeft === 1 ? "завтра" : `до дедлайна ${daysWord(daysLeft)}`) +
-  ` последний день — ${formatRu(date)}.\nВаш список ещё не готов: добавьте подарки и нажмите «✅ Мой список готов» на экране «📝 Мой список».`;
+const HOW_TO_READY = "Ваш список ещё не готов: добавьте подарки и нажмите «✅ Мой список готов» на экране «📝 Мой список».";
 
-export function deadlineSummaryParts(title: string, daysLeft: number, items: PlayerReadiness[]): string[] {
-  const when = daysLeft === 0 ? "сегодня последний день" : "завтра последний день";
+export function deadlineReminder(kind: ReminderKind, title: string, w: DeadlineWhen, msLeft: number): string {
+  const lead =
+    kind === "hour_before"
+      ? `⏰ До дедлайна в игре «${e(title)}» остался час — ${whenText(w)}.`
+      : kind === "day_before"
+        ? `⏰ Дедлайн в игре «${e(title)}» через сутки — ${whenText(w)}.`
+        : `⏰ Напоминание: дедлайн в игре «${e(title)}» — ${whenText(w)} (осталось ${timeLeftText(msLeft)}).`;
+  return `${lead}\n${HOW_TO_READY}`;
+}
+
+export function deadlineSummaryParts(kind: ReminderKind, title: string, w: DeadlineWhen, items: PlayerReadiness[]): string[] {
+  const when = kind === "hour_before" ? "остался час" : "осталось меньше суток";
   return splitParts(
-    `📅 Игра «${e(title)}»: ${when}. Списки ещё не готовы у:\n`,
+    `📅 Игра «${e(title)}»: до дедлайна ${when} (${whenText(w)}). Списки ещё не готовы у:\n`,
     items.map((p) => `• ${listName(p.name)} — ${p.wish_count === 0 ? "нет подарков" : "не отметил(а) список готовым"}`),
     "\n\nМожно подтолкнуть их или перенести дедлайн в «Управление игрой» → «📅 Дедлайн».",
   );

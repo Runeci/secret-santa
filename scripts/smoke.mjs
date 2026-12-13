@@ -98,8 +98,9 @@ try {
   const d = new Date(Date.now() + 10 * 86_400_000);
   const p2 = (n) => String(n).padStart(2, "0");
   await say(1, "Org", `${p2(d.getUTCDate())}.${p2(d.getUTCMonth() + 1)}.${d.getUTCFullYear()}`);
+  await say(1, "Org", "18:30"); // дедлайн = дата + время
   const ymd = d.getUTCFullYear() * 10000 + (d.getUTCMonth() + 1) * 100 + d.getUTCDate();
-  await click(1, "Org", `dz:1:${ymd}:3`);
+  await click(1, "Org", `dz:1:${ymd}:1830:3`);
   // уведомление идёт через очередь (пачки раз в ~секунду) — ждём
   for (let i = 0; i < 30 && !log.some((l) => /назначен дедлайн/.test(l.text ?? "")); i++) await sleep(500);
   if (!log.some((l) => /назначен дедлайн/.test(l.text ?? ""))) fail("participants should be notified about the deadline");
